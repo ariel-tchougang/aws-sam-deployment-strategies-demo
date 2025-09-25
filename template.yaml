@@ -1,0 +1,158 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: SAM deployment strategies demo (Lambda + CodeDeploy + Alarms + Dashboard)
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 5
+    MemorySize: 128
+    Tracing: Active
+
+Parameters:
+  DeployStrategy:
+    Type: String
+    Default: Canary10Percent5Minutes
+    AllowedValues:
+      - AllAtOnce
+      - Canary10Percent5Minutes
+      - Linear10PercentEvery1Minute
+    Description: Choice of deployment strategy
+  ReleaseName:
+    Type: String
+    Default: v1
+    Description: Logical release label (e.g. v1, v2)
+  FailHook:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: true => hook fails (rollback demo)
+
+Resources:
+
+  CodeDeployServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codedeploy.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSCodeDeployRoleForLambda
+
+  FortuneFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: app.lambda_handler
+      AutoPublishAlias: live
+      Environment:
+        Variables:
+          RELEASE_NAME: !Ref ReleaseName
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /fortune
+            Method: GET
+      DeploymentPreference:
+        Type: !Ref DeployStrategy
+        Role: !GetAtt CodeDeployServiceRole.Arn
+        Alarms:
+          - !Ref LambdaErrorAlarm
+        Hooks:
+          PreTraffic: !Ref CodeDeployHookFunction
+          PostTraffic: !Ref CodeDeployHookFunction
+
+  CodeDeployHookFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "CodeDeployHook_${AWS::StackName}"
+      CodeUri: src/
+      Handler: hook.lambda_handler
+      Environment:
+        Variables:
+          FAIL_HOOK: !Ref FailHook
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - codedeploy:PutLifecycleEventHookExecutionStatus
+              Resource: '*'
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowMethods: ['GET']
+
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Error alarm on 'live' alias (auto rollback if triggered)
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref FortuneFunction
+        - Name: Resource
+          Value: !Sub "${FortuneFunction}:live"
+
+  DemoDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "SAM-Deploy-Strategies-${AWS::StackName}"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Invocations by ExecutedVersion",
+                "metrics": [
+                  [ "AWS/Lambda", "Invocations", "FunctionName", "${FortuneFunction}", { "stat": "Sum", "label": "All (alias live)" } ],
+                  [ ".", "Invocations", ".", ".", "ExecutedVersion", "$LATEST", { "visible": false } ]
+                ],
+                "view": "timeSeries",
+                "region": "${AWS::Region}",
+                "period": 60,
+                "yAxis": { "left": { "min": 0 } }
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Errors (live alias)",
+                "metrics": [
+                  [ "AWS/Lambda", "Errors", "FunctionName", "${FortuneFunction}", "Resource", "${FortuneFunction}:live", { "stat": "Sum" } ]
+                ],
+                "view": "timeSeries",
+                "region": "${AWS::Region}",
+                "period": 60
+              }
+            }
+          ]
+        }
+
+Outputs:
+  ApiEndpoint:
+    Description: API URL
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/fortune"
+  AliasName:
+    Value: live
+  FunctionName:
+    Value: !Ref FortuneFunction
