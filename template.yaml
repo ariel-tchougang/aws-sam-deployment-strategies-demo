@@ -1,10 +1,12 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: SAM deployment strategies demo (Lambda + CodeDeploy + Alarms + Dashboard)
+Description: >-
+  SAM deployment strategies demo: a small API behind a Lambda alias, released with
+  CodeDeploy (AllAtOnce, Canary or Linear), a test hook and an error alarm for rollback.
 
 Globals:
   Function:
-    Runtime: python3.11
+    Runtime: python3.13
     Timeout: 5
     MemorySize: 128
     Tracing: Active
@@ -17,16 +19,26 @@ Parameters:
       - AllAtOnce
       - Canary10Percent5Minutes
       - Linear10PercentEvery1Minute
-    Description: Choice of deployment strategy
+    Description: How CodeDeploy moves the traffic to the new release
   ReleaseName:
     Type: String
     Default: v1
-    Description: Logical release label (e.g. v1, v2)
+    AllowedPattern: '^[A-Za-z0-9]+$'
+    ConstraintDescription: letters and digits only (e.g. v1, v2, beta)
+    Description: >-
+      Release label (e.g. v1, v2). A new name publishes a new Lambda version, so it starts a
+      CodeDeploy deployment. Letters and digits only: SAM puts it in a logical ID.
   FailHook:
     Type: String
     Default: "false"
     AllowedValues: ["true", "false"]
-    Description: true => hook fails (rollback demo)
+    Description: true = the test hook rejects the release (rollback demo)
+  HookDelaySeconds:
+    Type: Number
+    Default: 30
+    MinValue: 0
+    MaxValue: 300
+    Description: How long the failing hook "tests" before it rejects the release
 
 Resources:
 
@@ -40,6 +52,7 @@ Resources:
             Principal:
               Service: codedeploy.amazonaws.com
             Action: sts:AssumeRole
+      # Lets CodeDeploy move the alias, read the alarms, and invoke functions named CodeDeployHook_*
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AWSCodeDeployRoleForLambda
 
@@ -49,9 +62,14 @@ Resources:
       CodeUri: src/
       Handler: app.lambda_handler
       AutoPublishAlias: live
+      # SAM publishes a new version only when this value or the code changes. A parameter used
+      # in Environment is not enough: SAM sees "!Ref ReleaseName", not its value. With this line,
+      # a new release name is enough, without editing the code.
+      AutoPublishCodeSha256: !Ref ReleaseName
       Environment:
         Variables:
           RELEASE_NAME: !Ref ReleaseName
+          DEPLOY_STRATEGY: !Ref DeployStrategy
       Events:
         Api:
           Type: HttpApi
@@ -59,6 +77,7 @@ Resources:
             ApiId: !Ref HttpApi
             Path: /fortune
             Method: GET
+      # The whole release policy: how to move the traffic, what to watch, what to test
       DeploymentPreference:
         Type: !Ref DeployStrategy
         Role: !GetAtt CodeDeployServiceRole.Arn
@@ -71,12 +90,15 @@ Resources:
   CodeDeployHookFunction:
     Type: AWS::Serverless::Function
     Properties:
+      # The CodeDeploy managed policy only allows invoking functions named CodeDeployHook_*
       FunctionName: !Sub "CodeDeployHook_${AWS::StackName}"
       CodeUri: src/
       Handler: hook.lambda_handler
+      Timeout: 360
       Environment:
         Variables:
           FAIL_HOOK: !Ref FailHook
+          HOOK_DELAY_SECONDS: !Ref HookDelaySeconds
       Policies:
         - Version: '2012-10-17'
           Statement:
@@ -92,10 +114,11 @@ Resources:
         AllowOrigins: ['*']
         AllowMethods: ['GET']
 
+  # If the alias reports an error during a deployment, CodeDeploy rolls back
   LambdaErrorAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmDescription: Error alarm on 'live' alias (auto rollback if triggered)
+      AlarmDescription: Errors on the 'live' alias (CodeDeploy rolls back if it fires)
       Namespace: AWS/Lambda
       MetricName: Errors
       Statistic: Sum
@@ -110,6 +133,8 @@ Resources:
         - Name: Resource
           Value: !Sub "${FortuneFunction}:live"
 
+  # One line per version behind the alias (ExecutedVersion), so the traffic shift is visible.
+  # ${!PROP(...)} keeps a literal ${PROP(...)} for CloudWatch (Fn::Sub would read it otherwise).
   DemoDashboard:
     Type: AWS::CloudWatch::Dashboard
     Properties:
@@ -121,12 +146,12 @@ Resources:
               "type": "metric",
               "x": 0, "y": 0, "width": 12, "height": 6,
               "properties": {
-                "title": "Invocations by ExecutedVersion",
+                "title": "Invocations of the live alias, by version",
                 "metrics": [
-                  [ "AWS/Lambda", "Invocations", "FunctionName", "${FortuneFunction}", { "stat": "Sum", "label": "All (alias live)" } ],
-                  [ ".", "Invocations", ".", ".", "ExecutedVersion", "$LATEST", { "visible": false } ]
+                  [ { "expression": "SEARCH('{AWS/Lambda,ExecutedVersion,FunctionName,Resource} MetricName=\"Invocations\" FunctionName=\"${FortuneFunction}\"', 'Sum', 60)", "id": "byVersion", "label": "Version ${!PROP('Dim.ExecutedVersion')}" } ]
                 ],
                 "view": "timeSeries",
+                "stacked": true,
                 "region": "${AWS::Region}",
                 "period": 60,
                 "yAxis": { "left": { "min": 0 } }
@@ -156,3 +181,5 @@ Outputs:
     Value: live
   FunctionName:
     Value: !Ref FortuneFunction
+  DashboardUrl:
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=SAM-Deploy-Strategies-${AWS::StackName}"

@@ -2,19 +2,18 @@ import json
 import os
 import random
 
-RESPONSES = ["Hello world from {version}", "{version} says hi", "{version} online", "Brand new release {version}"]
+RESPONSES = ["Hello world from {version} - Dev on AWS Training Class", "{version} says hi - Dev on AWS Training Class", "{version} online", "Brand new release {version}", "AWS Training Demo release {version}"]
 
 def lambda_handler(event, context):
-    release = os.getenv("RELEASE_NAME", "v1")
+    # Each Lambda version keeps the environment it was published with: v1 answers "v1"
+    release = os.getenv("RELEASE_NAME", "demo-v10")
     msg = random.choice(RESPONSES).format(version=release)
-    version_label = release
-    deployment_strategy = "Linear10PercentEvery1Minute"
 
     body = {
-        "version": version_label,
+        "version": release,
         "msg": msg,
         "executedVersion": os.getenv("AWS_LAMBDA_FUNCTION_VERSION", "$LATEST"),
-        "deployment_strategy": deployment_strategy
+        "deployment_strategy": os.getenv("DEPLOY_STRATEGY", "unknown")
     }
     return {
         "statusCode": 200,
